@@ -31,6 +31,15 @@ import { uploadCoverToDrive, isDriveConfigured, isDriveUrl, fetchAudioBlobUrl, p
 import { isFirebaseConfigured } from './firebase';
 import { useAuth } from './contexts/AuthContext';
 
+function pickRandomIndex(length, excludeIndex) {
+  if (length <= 1) return 0;
+  if (excludeIndex < 0 || excludeIndex >= length) {
+    return Math.floor(Math.random() * length);
+  }
+  const offset = 1 + Math.floor(Math.random() * (length - 1));
+  return (excludeIndex + offset) % length;
+}
+
 export default function App() {
   const { currentUser, username, isAuthLoading, isFirebaseReady } = useAuth();
 
@@ -63,6 +72,7 @@ export default function App() {
   });
   const [playQueue, setPlayQueue] = useState([]);
   const [queueIndex, setQueueIndex] = useState(0);
+  const [playbackMode, setPlaybackMode] = useState('global'); // 'playlist' | 'global'
   const [isDarkMode, setIsDarkMode] = useState(true);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [isAddSongModalOpen, setIsAddSongModalOpen] = useState(false);
@@ -81,6 +91,9 @@ export default function App() {
   // Ref to track the desired play state for the canplay handler
   const wantsToPlayRef = useRef(false);
 
+  // Ref to track which song.id is currently loaded into audioRef.current.src
+  const loadedSongIdRef = useRef(null);
+
   // Create audio element once
   useEffect(() => {
     const audio = new Audio();
@@ -94,15 +107,22 @@ export default function App() {
     // When audio is ready to play, auto-play if the user intended to play
     const onCanPlay = () => {
       setIsBuffering(false); // Audio is ready — clear loading state
-      if (wantsToPlayRef.current) {
-        audio.play().catch(() => {
-          setIsPlaying(false);
+      if (wantsToPlayRef.current && audio.paused) {
+        audio.play().catch((err) => {
+          if (err?.name !== 'AbortError') {
+            setIsPlaying(false);
+          }
         });
       }
     };
 
+    const onPlaying = () => {
+      setIsBuffering(false);
+    };
+
     // Handle load errors (e.g. Google Drive redirect failures)
     const onError = () => {
+      if (!audio.getAttribute('src')) return;
       console.error('[SonicObsidian] Audio load error:', audio.error?.message);
       setIsPlaying(false);
       setIsBuffering(false);
@@ -111,6 +131,7 @@ export default function App() {
     audio.addEventListener('timeupdate', onTimeUpdate);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('canplay', onCanPlay);
+    audio.addEventListener('playing', onPlaying);
     audio.addEventListener('error', onError);
 
     // ── Pre-warm the Apps Script proxy on app mount ─────────────────────
@@ -123,19 +144,49 @@ export default function App() {
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('canplay', onCanPlay);
+      audio.removeEventListener('playing', onPlaying);
       audio.removeEventListener('error', onError);
       audio.pause();
+      loadedSongIdRef.current = null;
     };
   }, []);
 
   // Sync audio src when currentSong changes
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !currentSong) return;
+    if (!audio) return;
+
+    if (!currentSong) {
+      if (audio.getAttribute('src')) {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      }
+      loadedSongIdRef.current = null;
+      setIsBuffering(false);
+      return;
+    }
+
+    let cancelled = false;
+    loadedSongIdRef.current = null;
+    audio.pause();
+
+    const applyAudioSrc = (resolvedUrl) => {
+      if (cancelled) return;
+      audio.src = resolvedUrl;
+      loadedSongIdRef.current = currentSong.id;
+      audio.load();
+      if (wantsToPlayRef.current) {
+        audio.play().catch((err) => {
+          if (err?.name !== 'AbortError') {
+            console.error('[SonicObsidian] Audio play failed:', err);
+            setIsPlaying(false);
+          }
+        });
+      }
+    };
 
     if (currentSong.audioUrl) {
-      // Always reset and reload when song changes
-      audio.pause();
       setIsBuffering(true); // Show loading spinner
 
       // Google Drive URLs can't be played directly by <audio> — they return
@@ -145,48 +196,51 @@ export default function App() {
       if (isDriveUrl(currentSong.audioUrl)) {
         fetchAudioBlobUrl(currentSong.audioUrl)
           .then((blobUrl) => {
-            audio.src = blobUrl;
-            audio.load();
-            // isBuffering will be cleared by the canplay listener
+            applyAudioSrc(blobUrl);
           })
           .catch((err) => {
+            if (cancelled) return;
             console.error('[SonicObsidian] Audio proxy failed:', err);
             // Fallback: try the direct URL anyway (may work for small files)
-            audio.src = currentSong.audioUrl;
-            audio.load();
+            applyAudioSrc(currentSong.audioUrl);
           });
       } else {
         // Local blob URLs, data URLs, etc. — play directly
-        audio.src = currentSong.audioUrl;
-        audio.load();
+        applyAudioSrc(currentSong.audioUrl);
       }
     } else {
-      audio.pause();
-      audio.src = '';
+      if (audio.getAttribute('src')) {
+        audio.removeAttribute('src');
+        audio.load();
+      }
       setIsBuffering(false);
     }
     setProgress(0);
+
+    return () => {
+      cancelled = true;
+    };
   }, [currentSong?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Pre-fetch next track in background ──────────────────────────────────
   // While the current song plays, silently fetch the next song in the queue
   // so that when the user clicks skip (or the song ends), the next track
   // starts instantly from cache instead of waiting 5-8 seconds.
-  // Handles both sequential and shuffle mode.
+  // Handles both sequential playlist mode and random/global mode.
   useEffect(() => {
     if (!currentSong || playQueue.length < 2) return;
 
     // Determine which song(s) to pre-fetch
     const songsToPreFetch = [];
 
-    if (isShuffle) {
-      // In shuffle mode, we can't predict which song is next.
+    if (isShuffle || playbackMode === 'global') {
+      // In shuffle or global mode, next track is random.
       // Pre-fetch 2-3 random songs from the queue to increase the odds.
       const otherSongs = playQueue.filter((s) => s.id !== currentSong.id);
       const shuffled = [...otherSongs].sort(() => Math.random() - 0.5);
       songsToPreFetch.push(...shuffled.slice(0, 3));
     } else {
-      // Sequential: pre-fetch the next song in order
+      // Sequential playlist mode: pre-fetch the next song in order
       const nextIdx = (queueIndex + 1) % playQueue.length;
       songsToPreFetch.push(playQueue[nextIdx]);
       // Also pre-fetch the one after that if queue is large enough
@@ -202,25 +256,27 @@ export default function App() {
         prefetchAudioBlobUrl(song.audioUrl);
       }
     });
-  }, [currentSong?.id, playQueue, queueIndex, isShuffle]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [currentSong?.id, playQueue, queueIndex, isShuffle, playbackMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Sync play/pause state — only directly play/pause when audio is already loaded
+  // Sync play/pause state — only directly play/pause when the active song is loaded
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     wantsToPlayRef.current = isPlaying;
     if (isPlaying && currentSong?.audioUrl) {
-      // Only call play() directly if the audio is already loaded (readyState >= 3)
-      // Otherwise, the canplay listener will handle it when the buffer is ready
-      if (audio.readyState >= 3) {
-        audio.play().catch(() => {
-          setIsPlaying(false);
+      // Only call play() directly if THIS song is already loaded into audio.src
+      // and has enough data; otherwise, the loader / canplay handler will start it.
+      if (loadedSongIdRef.current === currentSong.id && audio.readyState >= 2 && audio.paused) {
+        audio.play().catch((err) => {
+          if (err?.name !== 'AbortError') {
+            setIsPlaying(false);
+          }
         });
       }
     } else {
       audio.pause();
     }
-  }, [isPlaying, currentSong?.audioUrl]);
+  }, [isPlaying, currentSong?.id, currentSong?.audioUrl]);
 
   // Sync volume / mute
   useEffect(() => {
@@ -278,113 +334,193 @@ export default function App() {
   }, []);
 
   // ── Playback helpers ───────────────────────────────────────────────────
-  const skipNext = useCallback(() => {
-    setPlayQueue((queue) => {
-      if (queue.length === 0) return queue;
-      setQueueIndex((idx) => {
-        let nextIdx;
-        if (isShuffle) {
-          nextIdx = Math.floor(Math.random() * queue.length);
-        } else {
-          nextIdx = (idx + 1) % queue.length;
+  const startTrack = useCallback((song) => {
+    if (!song) return;
+    wantsToPlayRef.current = true;
+    setIsPlaying(true);
+    setProgress(0);
+
+    // If re-clicking the already-loaded track, restart from 0 and ensure playback
+    if (loadedSongIdRef.current === song.id) {
+      const audio = audioRef.current;
+      if (audio && song.audioUrl) {
+        if (audio.readyState >= 1) {
+          audio.currentTime = 0;
         }
-        const nextSong = queue[nextIdx];
-        setCurrentSong(nextSong);
-        setProgress(0);
-        setIsPlaying(true);
-        triggerToast(`Now playing: "${nextSong.title}"`);
-        return nextIdx;
-      });
-      return queue;
+        if (audio.readyState >= 2) {
+          audio.play().catch((err) => {
+            if (err?.name !== 'AbortError') {
+              setIsPlaying(false);
+            }
+          });
+        }
+      }
+    }
+
+    setCurrentSong(song);
+    setHistory((h) => {
+      if (!h.some((s) => s.id === song.id)) return [song, ...h.slice(0, 5)];
+      return h;
     });
-  }, [isShuffle, triggerToast]);
+  }, []);
+
+  const skipNext = useCallback(() => {
+    const activeQueue =
+      playbackMode === 'global'
+        ? (songs.length > 0 ? songs : playQueue)
+        : playQueue;
+
+    if (activeQueue.length === 0) return;
+
+    const currentIdx = currentSong
+      ? activeQueue.findIndex((s) => s.id === currentSong.id)
+      : queueIndex;
+    const baseIdx = currentIdx >= 0 ? currentIdx : Math.min(queueIndex, activeQueue.length - 1);
+
+    let nextIdx;
+    if (playbackMode === 'global') {
+      nextIdx = pickRandomIndex(activeQueue.length, baseIdx);
+      if (playQueue !== activeQueue) {
+        setPlayQueue(activeQueue);
+      }
+    } else if (isShuffle) {
+      nextIdx = pickRandomIndex(activeQueue.length, baseIdx);
+    } else {
+      nextIdx = (baseIdx + 1) % activeQueue.length;
+    }
+
+    const nextSong = activeQueue[nextIdx];
+    if (!nextSong) return;
+
+    setQueueIndex(nextIdx);
+    startTrack(nextSong);
+    triggerToast(`Now playing: "${nextSong.title}"`);
+  }, [playbackMode, songs, playQueue, currentSong, queueIndex, isShuffle, startTrack, triggerToast]);
 
   const skipPrev = useCallback(() => {
-    setPlayQueue((queue) => {
-      if (queue.length === 0) return queue;
-      setQueueIndex((idx) => {
-        const prevIdx = idx === 0 ? queue.length - 1 : idx - 1;
-        const prevSong = queue[prevIdx];
-        setCurrentSong(prevSong);
-        setProgress(0);
-        setIsPlaying(true);
-        triggerToast(`Playing previous: "${prevSong.title}"`);
-        return prevIdx;
-      });
-      return queue;
-    });
-  }, [triggerToast]);
+    const activeQueue =
+      playbackMode === 'global'
+        ? (songs.length > 0 ? songs : playQueue)
+        : playQueue;
+
+    if (activeQueue.length === 0) return;
+
+    const currentIdx = currentSong
+      ? activeQueue.findIndex((s) => s.id === currentSong.id)
+      : queueIndex;
+    const baseIdx = currentIdx >= 0 ? currentIdx : Math.min(queueIndex, activeQueue.length - 1);
+
+    const prevIdx = baseIdx <= 0 ? activeQueue.length - 1 : baseIdx - 1;
+    const prevSong = activeQueue[prevIdx];
+    if (!prevSong) return;
+
+    if (playbackMode === 'global' && playQueue !== activeQueue) {
+      setPlayQueue(activeQueue);
+    }
+    setQueueIndex(prevIdx);
+    startTrack(prevSong);
+    triggerToast(`Playing previous: "${prevSong.title}"`);
+  }, [playbackMode, songs, playQueue, currentSong, queueIndex, startTrack, triggerToast]);
 
   // Fix: handleAutoNext uses skipNext via ref so the 'ended' event always has latest
   const handleAutoNext = useCallback(() => {
     if (isRepeat) {
       const audio = audioRef.current;
-      if (audio) { audio.currentTime = 0; audio.play().catch(() => {}); }
+      wantsToPlayRef.current = true;
+      setIsPlaying(true);
       setProgress(0);
+      if (audio && currentSong?.audioUrl) {
+        if (audio.readyState >= 1) {
+          audio.currentTime = 0;
+        }
+        audio.play().catch((err) => {
+          if (err?.name !== 'AbortError') {
+            setIsPlaying(false);
+          }
+        });
+      }
     } else {
       skipNext();
     }
-  }, [isRepeat, skipNext]);
+  }, [isRepeat, currentSong?.audioUrl, skipNext]);
 
   // Keep the ref in sync with the latest handleAutoNext
   useEffect(() => {
     handleAutoNextRef.current = handleAutoNext;
   }, [handleAutoNext]);
 
+  // Play any song globally (HomeView, LibraryView, Search)
   const playSong = useCallback((song) => {
-    setCurrentSong(song);
-    setProgress(0);
-    setIsPlaying(true);
+    if (!song) return;
+    const globalQueue = songs.some((s) => s.id === song.id) ? songs : [song, ...songs];
+    const idx = globalQueue.findIndex((s) => s.id === song.id);
 
-    setPlayQueue((prev) => {
-      if (!prev.some((s) => s.id === song.id)) {
-        const newQueue = [song, ...prev];
-        setQueueIndex(0);
-        return newQueue;
-      } else {
-        const idx = prev.findIndex((s) => s.id === song.id);
-        setQueueIndex(idx);
-        return prev;
-      }
-    });
-
-    setHistory((h) => {
-      if (!h.some((s) => s.id === song.id)) return [song, ...h.slice(0, 5)];
-      return h;
-    });
-
+    setPlaybackMode('global');
+    setPlayQueue(globalQueue);
+    setQueueIndex(idx >= 0 ? idx : 0);
+    startTrack(song);
     triggerToast(`Playing: "${song.title}"`);
-  }, [triggerToast]);
+  }, [songs, startTrack, triggerToast]);
+
+  // Play a specific song inside a playlist (sequential playlist mode)
+  const playSongFromPlaylist = useCallback((song, playlist) => {
+    if (!song) return;
+    const pSongs = playlist
+      ? songs.filter((s) => playlist.songIds.includes(s.id))
+      : [song];
+    const queue = pSongs.some((s) => s.id === song.id) ? pSongs : [song, ...pSongs];
+    const idx = queue.findIndex((s) => s.id === song.id);
+
+    setPlaybackMode('playlist');
+    setIsShuffle(false);
+    setPlayQueue(queue);
+    setQueueIndex(idx >= 0 ? idx : 0);
+    startTrack(song);
+    triggerToast(`Playing: "${song.title}"`);
+  }, [songs, startTrack, triggerToast]);
+
+  // Play a track from NowPlayingView's Up Next queue while preserving playbackMode
+  const playSongFromQueue = useCallback((song) => {
+    if (!song) return;
+    const idx = playQueue.findIndex((s) => s.id === song.id);
+    if (idx >= 0) {
+      setQueueIndex(idx);
+    } else {
+      setPlayQueue((prev) => [song, ...prev]);
+      setQueueIndex(0);
+    }
+    startTrack(song);
+    triggerToast(`Playing: "${song.title}"`);
+  }, [playQueue, startTrack, triggerToast]);
 
   const playPlaylist = useCallback((playlist) => {
     const pSongs = songs.filter((s) => playlist.songIds.includes(s.id));
     if (pSongs.length > 0) {
+      setPlaybackMode('playlist');
+      setIsShuffle(false);
       setPlayQueue(pSongs);
-      setCurrentSong(pSongs[0]);
       setQueueIndex(0);
-      setProgress(0);
-      setIsPlaying(true);
+      startTrack(pSongs[0]);
       triggerToast(`Playing playlist: "${playlist.name}"`);
     } else {
       triggerToast('No tracks in this playlist yet.');
     }
-  }, [songs, triggerToast]);
+  }, [songs, startTrack, triggerToast]);
 
   const playPlaylistRandomly = useCallback((playlist) => {
     const pSongs = songs.filter((s) => playlist.songIds.includes(s.id));
     if (pSongs.length > 0) {
       const shuffled = [...pSongs].sort(() => Math.random() - 0.5);
-      setPlayQueue(shuffled);
-      setCurrentSong(shuffled[0]);
-      setQueueIndex(0);
-      setProgress(0);
-      setIsPlaying(true);
+      setPlaybackMode('playlist');
       setIsShuffle(true);
+      setPlayQueue(shuffled);
+      setQueueIndex(0);
+      startTrack(shuffled[0]);
       triggerToast(`🔀 Shuffled: "${playlist.name}"`);
     } else {
       triggerToast('No tracks in this playlist yet.');
     }
-  }, [songs, triggerToast]);
+  }, [songs, startTrack, triggerToast]);
 
   // ── Playlist management ────────────────────────────────────────────────
   const addSongToPlaylist = useCallback((playlistId, songId) => {
@@ -446,14 +582,16 @@ export default function App() {
       });
     }
 
-    setPlayQueue((prev) => [newSong, ...prev]);
-    setCurrentSong(newSong);
-    setQueueIndex(0);
-    setProgress(0);
-    setIsPlaying(true);
+    const updatedSongs = songs.some((s) => s.id === newSong.id) ? songs : [newSong, ...songs];
+    const idx = updatedSongs.findIndex((s) => s.id === newSong.id);
+
+    setPlaybackMode('global');
+    setPlayQueue(updatedSongs);
+    setQueueIndex(idx >= 0 ? idx : 0);
+    startTrack(newSong);
 
     triggerToast(`"${newSong.title}" uploaded & playing!`);
-  }, [isCloudMode, triggerToast]);
+  }, [songs, isCloudMode, startTrack, triggerToast]);
 
   // ── Delete a song globally ──────────────────────────────────────────────
   const handleDeleteSong = useCallback(async (songId) => {
@@ -594,9 +732,12 @@ export default function App() {
     const audio = audioRef.current;
     if (audio) {
       audio.pause();
-      audio.src = '';
+      audio.removeAttribute('src');
+      audio.load();
     }
+    loadedSongIdRef.current = null;
     wantsToPlayRef.current = false;
+    setIsBuffering(false);
     setCurrentSong(null);
     setIsPlaying(false);
     setProgress(0);
@@ -734,7 +875,7 @@ export default function App() {
               <PlaylistDetailView
                 playlist={selectedPlaylist}
                 songs={songs}
-                onPlaySong={playSong}
+                onPlaySong={(song) => playSongFromPlaylist(song, selectedPlaylist)}
                 onPlayPlaylist={playPlaylist}
                 onPlayPlaylistRandomly={playPlaylistRandomly}
                 onAddSongToPlaylist={addSongToPlaylist}
@@ -766,7 +907,7 @@ export default function App() {
           onToggleLike={handleToggleLike}
           onClose={() => setActiveScreen('home')}
           playQueue={playQueue}
-          onPlaySong={playSong}
+          onPlaySong={playSongFromQueue}
         />
       )}
 
